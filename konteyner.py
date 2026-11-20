@@ -66,14 +66,37 @@ def bundled_icon(name: str) -> QIcon:
     return _icon_cache[key]
 
 
-def icon(*names: str) -> QIcon:
-    """Önce sistem ikon temasına (Breeze, Papirus…), sonra gömülü SVG setine bakar.
+_standard_icons: set[str] | None = None
 
-    KONTEYNER_ICONS=bundled ortam değişkeni temayı atlayıp gömülü seti zorlar.
-    Mac ve Windows'ta freedesktop teması olmadığından genelde gömülü set kullanılır.
+
+def standard_icon_names() -> set[str]:
+    """Qt'nin QIcon.ThemeIcon ile tanımladığı standart freedesktop adları.
+
+    Qt 6.7+ macOS'ta bunları SF Symbols'a, Windows'ta Segoe Fluent ikonlarına eşler.
+    """
+    global _standard_icons
+    if _standard_icons is None:
+        names = [n for n in dir(QIcon.ThemeIcon) if n[:1].isupper() and n != "NThemeIcons"]
+        _standard_icons = {re.sub(r"(?<!^)(?=[A-Z])", "-", n).lower() for n in names}
+    return _standard_icons
+
+
+def icon(*names: str) -> QIcon:
+    """Uygun ikonu seçer.
+
+    Linux ve Windows: önce tema / platform ikonları (Breeze, Papirus; Windows'ta
+    Segoe Fluent), sonra gömülü SVG seti.
+    macOS: yalnızca ilk ad Qt'nin standart adlarındansa SF Symbols, değilse gömülü
+    set. Yedek adlar SF Symbols eşlemesine sokulmaz; ör. ``go-down`` macOS'ta
+    indirme oku değil chevron olur.
+    KONTEYNER_ICONS=bundled ortam değişkeni temayı tamamen atlar.
     """
     if os.environ.get("KONTEYNER_ICONS") != "bundled":
-        for n in names:
+        if not IS_MAC:
+            candidates = names
+        else:
+            candidates = names[:1] if names and names[0] in standard_icon_names() else ()
+        for n in candidates:
             if QIcon.hasThemeIcon(n):
                 ic = QIcon.fromTheme(n)
                 if not ic.isNull():
@@ -363,6 +386,8 @@ class RunDialog(QDialog):
         self.preview.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
 
         form = QFormLayout()
+        # macOS stili alanları varsayılan olarak genişletmez; önizleme kesilmesin
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         if allow_save:
             form.addRow("Hazır ayar adı:", self.label)
         form.addRow("İmaj:", self.image)
@@ -642,7 +667,11 @@ class MainWindow(QMainWindow):
 
     def _build_toolbar_and_menus(self):
         tb = QToolBar("Ana araç çubuğu", objectName="mainToolBar")
-        tb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        if IS_MAC:  # macOS'ta yerel düzen: küçük ikon, altında yazı
+            tb.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            tb.setIconSize(QSize(20, 20))
+        else:
+            tb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         tb.setMovable(False)
         self.addToolBar(tb)
         for a in (self.a_run, None, self.a_start, self.a_stop, self.a_restart, None,

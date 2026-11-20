@@ -43,6 +43,22 @@ jobs:
           QT_QPA_PLATFORM: ${{ runner.os == 'Linux' && 'offscreen' || '' }}
         run: python konteyner.py --self-test
 
+      # Linux'ta yerel (Breeze) görünüm sistemin PySide6 paketiyle geldiği için
+      # ikili yerine install.sh içeren bir kaynak arşivi dağıtılır.
+      - name: Arşivle (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          tar czf Konteyner-linux.tar.gz --transform 's,^,konteyner/,' \
+            konteyner.py konteyner.svg konteyner.desktop install.sh uninstall.sh README.md icons
+          tar tzf Konteyner-linux.tar.gz
+
+      - name: Paketi yükle (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Konteyner-linux
+          path: Konteyner-linux.tar.gz
+
       - name: Paketle
         if: matrix.package
         run: pyinstaller --noconfirm packaging/konteyner.spec
@@ -98,11 +114,31 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Etiket ile VERSION aynı mı?
+        run: |
+          code_version=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' konteyner.py)
+          if [ "v$code_version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Etiket $GITHUB_REF_NAME, konteyner.py içindeki VERSION ise $code_version"
+            exit 1
+          fi
+
       - uses: actions/download-artifact@v4
         with:
           pattern: Konteyner-*
+          path: dist
           merge-multiple: true
+
+      - name: Sağlama toplamları
+        working-directory: dist
+        run: sha256sum Konteyner-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+
       - uses: softprops/action-gh-release@v2
         with:
-          files: Konteyner-*.zip
+          name: Konteyner ${{ github.ref_name }}
+          body_path: packaging/release-notes.md
           generate_release_notes: true
+          files: |
+            dist/Konteyner-*
+            dist/SHA256SUMS.txt

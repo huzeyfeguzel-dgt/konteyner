@@ -23,7 +23,17 @@ Arka planda yalnızca `docker` CLI'ı çağırır. Docker Desktop, OrbStack, Ran
 
 macOS'ta kısayollar Ctrl yerine Cmd ile çalışır.
 
+## İndirme
+
+Hazır paketler [Releases](https://github.com/huzeyfeguzel-dgt/konteyner/releases) sayfasında:
+
+- `Konteyner-linux.tar.gz`
+- `Konteyner-macos-arm64.zip`
+- `Konteyner-windows-x64.zip`
+
 ## Linux
+
+Release'teki `Konteyner-linux.tar.gz` arşivini açıp `./install.sh` çalıştırmak yeterli. Linux için ikili paket yok: Plasma ile yerel görünüm, sistemin PySide6 paketi sayesinde geliyor.
 
 Kaynaktan çalıştırmak için:
 
@@ -43,7 +53,21 @@ Gereksinimler: `python3-pyside6.qtwidgets` (Plasma ile uyum için pip yerine da�
 
 ## macOS ve Windows
 
-Hazır paketler GitHub Actions'ta derlenir. `main` dalına yapılan her push sonrası **Actions → Derleme** çalışmasının sayfasında `Konteyner-macos-arm64` ve `Konteyner-windows-x64` paketleri indirilebilir. `v*` etiketi (ör. `v0.2.0`) push edildiğinde aynı paketler bir GitHub sürümüne eklenir.
+Paketler GitHub Actions'ta derlenir. `main` dalına yapılan her push sonrası **Actions → Derleme** çalışmasının sayfasında artefakt olarak bulunur.
+
+## Yeni sürüm çıkarma
+
+`konteyner.py` içindeki `VERSION` değerini güncelleyip commit'leyin, ardından aynı sürümle bir etiket push edin:
+
+```bash
+git tag v0.3.0
+```
+
+```bash
+git push origin v0.3.0
+```
+
+CI üç paketi derler, sağlama toplamlarını hesaplar ve `packaging/release-notes.md` notlarıyla release'i yayınlar. Etiket ile `VERSION` uyuşmazsa yayın durur.
 
 Paketler imzasız olduğu için işletim sistemi ilk açılışta uyarı verir:
 

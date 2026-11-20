@@ -1,0 +1,19 @@
+[Desktop Entry]
+Type=Application
+Name=Konteyner
+GenericName=Docker Container Manager
+GenericName[tr]=Docker Konteyner Yöneticisi
+Comment=Manage Docker containers, images and run presets
+Comment[tr]=Docker konteynerlerini, imajlarını ve hazır çalıştırma ayarlarını yönet
+Exec=konteyner
+Icon=konteyner
+Terminal=false
+Categories=Qt;KDE;Development;
+Keywords=docker;container;konteyner;image;compose;
+StartupWMClass=konteyner
+Actions=new-container;
+
+[Desktop Action new-container]
+Name=New container…
+Name[tr]=Yeni konteyner…
+Exec=konteyner --run

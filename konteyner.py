@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Konteyner: KDE Plasma için hafif, yerel görünümlü Docker yöneticisi.
+"""Konteyner: hafif, yerel görünümlü Docker yöneticisi (Linux/KDE, macOS, Windows).
 
-Docker CLI'yı QProcess ile asenkron çağırır; arayüz Qt Widgets olduğu için
-Plasma altında Breeze stili, ikon teması ve renk şemasını kendiliğinden alır.
+Docker CLI'yı QProcess ile asenkron çağırır. Arayüz Qt Widgets olduğu için her
+platformda o platformun stilini alır: Plasma'da Breeze, Windows 11'de Fluent,
+macOS'ta Aqua. İkonlar Linux'ta sistem temasından, bulunamazsa uygulamayla
+gelen tek renkli SVG setinden gelir.
 """
 from __future__ import annotations
 
@@ -11,13 +13,14 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import (QLibraryInfo, QLocale, QObject, QProcess, QSettings, QSize, Qt,
-                            QTimer, QTranslator, QUrl)
+from PySide6.QtCore import (QLibraryInfo, QLocale, QObject, QProcess, QSettings, QSize,
+                            QStandardPaths, Qt, QTimer, QTranslator, QUrl)
 from PySide6.QtGui import (QAction, QDesktopServices, QFontDatabase, QIcon,
-                           QKeySequence, QTextCursor)
+                           QKeySequence, QPalette, QPixmap, QTextCursor)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
     QDialogButtonBox, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog,
@@ -27,29 +30,122 @@ from PySide6.QtWidgets import (
 
 APP_ID = "konteyner"
 APP_NAME = "Konteyner"
-CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / APP_ID
-PRESETS_FILE = CONFIG_DIR / "presets.json"
+VERSION = "0.2.0"
+IS_MAC = sys.platform == "darwin"
+IS_WIN = sys.platform == "win32"
+IS_LINUX = not (IS_MAC or IS_WIN)
+# PyInstaller paketinde veriler _MEIPASS altında; kaynaktan çalışırken betiğin yanında
+RES_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+ICON_DIR = RES_DIR / "icons"
+DOCKER = "docker"  # main() içinde tam yola çözülür
 COMPOSE_LABEL = "com.docker.compose.project"
 ID_ROLE = Qt.UserRole
 STATE_ROLE = Qt.UserRole + 1
 PORTS_ROLE = Qt.UserRole + 2
 
 
+_icon_cache: dict[tuple[str, str], QIcon] = {}
+
+
+def bundled_icon(name: str) -> QIcon:
+    """icons/<ad>.svg dosyasını yazı rengine boyayıp çok boyutlu QIcon yapar."""
+    f = ICON_DIR / f"{name}.svg"
+    if not f.is_file():
+        return QIcon()
+    color = QApplication.palette().color(QPalette.WindowText).name()
+    key = (name, color)
+    if key not in _icon_cache:
+        svg = f.read_text(encoding="utf-8").replace("currentColor", color)
+        ic = QIcon()
+        for size in (16, 22, 24, 32, 48, 64):
+            pm = QPixmap()
+            if pm.loadFromData(svg.replace("<svg ", f'<svg width="{size}" height="{size}" ', 1)
+                               .encode(), "SVG"):
+                ic.addPixmap(pm)
+        _icon_cache[key] = ic
+    return _icon_cache[key]
+
+
 def icon(*names: str) -> QIcon:
-    """Tema ikonlarından ilk bulunanı döndürür (Breeze, Papirus, ...)."""
+    """Önce sistem ikon temasına (Breeze, Papirus…), sonra gömülü SVG setine bakar.
+
+    KONTEYNER_ICONS=bundled ortam değişkeni temayı atlayıp gömülü seti zorlar.
+    Mac ve Windows'ta freedesktop teması olmadığından genelde gömülü set kullanılır.
+    """
+    if os.environ.get("KONTEYNER_ICONS") != "bundled":
+        for n in names:
+            if QIcon.hasThemeIcon(n):
+                ic = QIcon.fromTheme(n)
+                if not ic.isNull():
+                    return ic
     for n in names:
-        if QIcon.hasThemeIcon(n):
-            return QIcon.fromTheme(n)
+        ic = bundled_icon(n)
+        if not ic.isNull():
+            return ic
     return QIcon()
 
 
-def terminal_command(args: list[str]) -> tuple[str, list[str]] | None:
-    """Verilen komutu yeni bir terminal penceresinde çalıştıracak program/argümanları döndürür."""
+def config_dir() -> Path:
+    if IS_LINUX:
+        return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / APP_ID
+    # macOS: ~/Library/Preferences/konteyner, Windows: %LOCALAPPDATA%\konteyner\konteyner
+    return Path(QStandardPaths.writableLocation(QStandardPaths.AppConfigLocation))
+
+
+def presets_file() -> Path:
+    return config_dir() / "presets.json"
+
+
+def find_docker() -> str | None:
+    """docker CLI'yı bulur. macOS'ta Finder'dan açılan uygulamalar kabuğun PATH'ini
+    görmediği için bilinen kurulum yerlerine de bakılır."""
+    found = shutil.which("docker")
+    if found:
+        return found
+    home = Path.home()
+    if IS_MAC:
+        cands = ["/usr/local/bin/docker", "/opt/homebrew/bin/docker",
+                 home / ".docker/bin/docker", home / ".orbstack/bin/docker",
+                 home / ".rd/bin/docker",
+                 "/Applications/Docker.app/Contents/Resources/bin/docker"]
+    elif IS_WIN:
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        cands = [Path(pf) / "Docker/Docker/resources/bin/docker.exe",
+                 home / "AppData/Local/Programs/Rancher Desktop/resources/resources/win32/bin/docker.exe"]
+    else:
+        cands = ["/usr/bin/docker", "/usr/local/bin/docker", home / ".docker/bin/docker"]
+    for c in cands:
+        if Path(c).is_file() and os.access(c, os.X_OK):
+            return str(c)
+    return None
+
+
+def open_in_terminal(args: list[str]) -> str | None:
+    """Komutu yeni bir terminal penceresinde çalıştırır. Hata varsa açıklamasını döndürür."""
+    if IS_MAC:
+        script = shlex.join(args).replace("\\", "\\\\").replace('"', '\\"')
+        ok = QProcess.startDetached("osascript", [
+            "-e", f'tell application "Terminal" to do script "{script}"',
+            "-e", 'tell application "Terminal" to activate'])
+        return None if (ok[0] if isinstance(ok, tuple) else ok) else "Terminal.app açılamadı."
+    if IS_WIN:
+        try:
+            if shutil.which("wt"):
+                # Windows Terminal ';' karakterini sekme ayırıcı sayar, kaçırmak gerekir
+                subprocess.Popen(["wt", "new-tab", "--title", APP_NAME,
+                                  *[a.replace(";", "\\;") for a in args]])
+            else:
+                subprocess.Popen(["cmd.exe", "/k", *args],
+                                 creationflags=subprocess.CREATE_NEW_CONSOLE)
+            return None
+        except OSError as e:
+            return f"Terminal açılamadı: {e}"
     for term, flag in (("konsole", "-e"), ("x-terminal-emulator", "-e"),
                        ("gnome-terminal", "--"), ("xterm", "-e")):
         if shutil.which(term):
-            return term, [flag, *args]
-    return None
+            ok = QProcess.startDetached(term, [flag, *args])
+            return None if (ok[0] if isinstance(ok, tuple) else ok) else f"{term} açılamadı."
+    return "Konsole ya da başka bir terminal emülatörü bulunamadı."
 
 
 def published_host_ports(ports: str) -> list[str]:
@@ -100,7 +196,7 @@ class Docker(QObject):
 
     def run(self, args: list[str], on_done=None) -> None:
         p = QProcess(self)
-        p.setProgram("docker")
+        p.setProgram(DOCKER)
         p.setArguments(args)
         reported = False
 
@@ -127,6 +223,14 @@ class Docker(QObject):
         p.errorOccurred.connect(errored)
         self._procs.add(p)
         p.start()
+
+    def shutdown(self) -> None:
+        """Pencere kapanırken yarım kalan docker çağrılarını sessizce sonlandırır."""
+        for p in list(self._procs):
+            p.blockSignals(True)
+            p.kill()
+            p.waitForFinished(500)
+        self._procs.clear()
 
     def json_lines(self, args: list[str], on_done) -> None:
         def done(ok, out, err):
@@ -196,7 +300,7 @@ class OutputDialog(QDialog):
         self.proc.errorOccurred.connect(
             lambda e: e == QProcess.FailedToStart and self._append("docker başlatılamadı.\n"))
         self.status.setText("Çalışıyor…")
-        self.proc.start("docker", args)
+        self.proc.start(DOCKER, args)
 
     def _append(self, text: str):
         sb = self.view.verticalScrollBar()
@@ -394,6 +498,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_NAME)
+        self.setUnifiedTitleAndToolBarOnMac(True)
         self.docker = Docker(self)
         self.settings = QSettings(APP_ID, APP_ID)
         self.presets: list[dict] = self._load_presets()
@@ -528,6 +633,9 @@ class MainWindow(QMainWindow):
         self.a_p_del = A("Sil", ("edit-delete",), self.delete_preset)
 
         self.a_quit = A("Çık", ("application-exit",), self.close, QKeySequence.Quit)
+        self.a_quit.setMenuRole(QAction.QuitRole)  # macOS: uygulama menüsüne taşınır
+        self.a_about = A(f"{APP_NAME} hakkında", ("help-about",), self.about)
+        self.a_about.setMenuRole(QAction.AboutRole)
         self.container_actions = [self.a_start, self.a_stop, self.a_restart, self.a_pause,
                                   self.a_remove, self.a_logs, self.a_shell, self.a_browser,
                                   self.a_inspect]
@@ -566,6 +674,17 @@ class MainWindow(QMainWindow):
             m.addAction(a)
         m = mb.addMenu("&Görünüm")
         m.addAction(self.a_refresh)
+        m = mb.addMenu("&Yardım")
+        m.addAction(self.a_about)
+
+    def about(self):
+        QMessageBox.about(
+            self, f"{APP_NAME} hakkında",
+            f"<h3>{APP_NAME} {VERSION}</h3>"
+            "<p>Docker konteynerlerini, imajlarını ve hazır çalıştırma ayarlarını "
+            "yöneten hafif bir masaüstü uygulaması.</p>"
+            f"<p>docker: <code>{DOCKER}</code><br>"
+            f"Hazır ayarlar: <code>{presets_file()}</code></p>")
 
     # -- yardımcılar ------------------------------------------------------ #
     def _error(self, title: str, err: str):
@@ -622,11 +741,11 @@ class MainWindow(QMainWindow):
         self.events.finished.connect(lambda *_: QTimer.singleShot(5000, self._restart_events))
         self.events.errorOccurred.connect(
             lambda e: e == QProcess.FailedToStart and QTimer.singleShot(5000, self._restart_events))
-        self.events.start("docker", ["events", "--format", "{{.Type}} {{.Action}}"])
+        self.events.start(DOCKER, ["events", "--format", "{{.Type}} {{.Action}}"])
 
     def _restart_events(self):
         if self.events.state() == QProcess.NotRunning:
-            self.events.start("docker", ["events", "--format", "{{.Type}} {{.Action}}"])
+            self.events.start(DOCKER, ["events", "--format", "{{.Type}} {{.Action}}"])
             self.refresh()
 
     def _on_event(self):
@@ -834,14 +953,11 @@ class MainWindow(QMainWindow):
         self._in_terminal(cmd)
 
     def _in_terminal(self, cmd: list[str]):
-        t = terminal_command(cmd)
-        if not t:
-            self._error("Terminal bulunamadı", "Konsole ya da başka bir terminal emülatörü kurulu değil.\n\n"
-                        + shlex.join(cmd))
-            return
-        r = QProcess.startDetached(*t)
-        if not (r[0] if isinstance(r, tuple) else r):
-            self._error("Terminal açılamadı", shlex.join(cmd))
+        if cmd and cmd[0] == "docker":
+            cmd = [DOCKER, *cmd[1:]]
+        err = open_in_terminal(cmd)
+        if err:
+            self._error("Terminal açılamadı", f"{err}\n\n{shlex.join(cmd)}")
 
     def open_browser(self):
         it = self._current_container()
@@ -952,16 +1068,17 @@ class MainWindow(QMainWindow):
     # -- hazır ayarlar ---------------------------------------------------- #
     def _load_presets(self) -> list[dict]:
         try:
-            data = json.loads(PRESETS_FILE.read_text())
+            data = json.loads(presets_file().read_text(encoding="utf-8"))
             return [p for p in data if isinstance(p, dict) and p.get("image")]
         except (OSError, json.JSONDecodeError):
             return []
 
     def _save_presets(self):
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = PRESETS_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.presets, ensure_ascii=False, indent=2))
-        tmp.replace(PRESETS_FILE)
+        target = presets_file()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.presets, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(target)
 
     def _fill_presets(self):
         self.plist.clear()
@@ -1034,30 +1151,91 @@ class MainWindow(QMainWindow):
 
     # -- kapanış ---------------------------------------------------------- #
     def closeEvent(self, ev):
-        self.settings.setValue("geometry", self.saveGeometry())
-        self.events.finished.disconnect()
+        if not getattr(self, "self_test", False):
+            self.settings.setValue("geometry", self.saveGeometry())
+        self.docker.shutdown()
+        self.events.blockSignals(True)
         self.events.kill()
         self.events.waitForFinished(1000)
         super().closeEvent(ev)
 
 
+def self_test(app: QApplication) -> int:
+    """Paketin ve arayüzün ayağa kalktığını doğrular (CI için). Docker gerekmez.
+
+    KONTEYNER_SELFTEST_DIR verilirse ekran görüntüleri ve rapor oraya yazılır.
+    """
+    out_dir = os.environ.get("KONTEYNER_SELFTEST_DIR")
+    lines, failures = [], []
+
+    def check(cond, msg):
+        (lines if cond else failures).append(("OK   " if cond else "FAIL ") + msg)
+
+    check(ICON_DIR.is_dir(), f"ikon klasörü: {ICON_DIR}")
+    check(not app.windowIcon().isNull(), "uygulama ikonu")
+    check(build_run_args({"image": "nginx", "name": "w", "ports": "8080:80", "mode": "detach"})
+          == ["run", "-d", "--name", "w", "-p", "8080:80", "nginx"], "build_run_args")
+    check(published_host_ports("0.0.0.0:8080->80/tcp, :::8080->80/tcp") == ["8080"],
+          "published_host_ports")
+    win = MainWindow()
+    win.self_test = True  # kapanışta kullanıcının pencere ayarlarına dokunma
+    win.show()
+    for _ in range(10):
+        app.processEvents()
+    missing = [a.text() for name, a in vars(win).items()
+               if name.startswith("a_") and isinstance(a, QAction) and a.icon().isNull()]
+    check(not missing, "tüm eylemlerin ikonu var" + (f" (eksik: {missing})" if missing else ""))
+    lines.append(f"INFO platform={QApplication.platformName()} stil={app.style().name()} "
+                 f"qt={QLibraryInfo.version().toString()} docker={DOCKER}")
+    if out_dir:
+        d = Path(out_dir)
+        d.mkdir(parents=True, exist_ok=True)
+        win.grab().save(str(d / "ana-pencere.png"))
+        dlg = RunDialog(["nginx:alpine"], {"label": "Örnek", "image": "nginx:alpine",
+                                           "name": "web", "ports": "8080:80"}, win)
+        dlg.show()
+        for _ in range(10):
+            app.processEvents()
+        dlg.grab().save(str(d / "calistir.png"))
+        dlg.close()
+    win.close()
+    report = "\n".join(lines + failures)
+    if sys.stdout:  # pencereli PyInstaller paketinde stdout yok
+        print(report, flush=True)
+    if out_dir:
+        (Path(out_dir) / "rapor.txt").write_text(report + "\n", encoding="utf-8")
+    return 1 if failures else 0
+
+
 def main():
+    global DOCKER
     app = QApplication(sys.argv)
     app.setApplicationName(APP_ID)
     app.setApplicationDisplayName(APP_NAME)
+    app.setApplicationVersion(VERSION)
     app.setOrganizationName(APP_ID)
     app.setDesktopFileName(APP_ID)  # Wayland app_id → görev çubuğu ikonu ve gruplama
     # Arayüz Türkçe; Qt'nin kendi metinleri (İptal, Evet/Hayır…) de Türkçe olsun
     qt_tr = QTranslator(app)
-    if qt_tr.load(QLocale(QLocale.Turkish, QLocale.Turkey), "qtbase", "_", QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
+    if qt_tr.load(QLocale(QLocale.Turkish, QLocale.Turkey), "qtbase", "_",
+                  QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
         app.installTranslator(qt_tr)
-    local_icon = Path(__file__).resolve().with_name("konteyner.svg")
-    app_icon = icon("konteyner")
-    if app_icon.isNull() and local_icon.exists():
-        app_icon = QIcon(str(local_icon))
-    app.setWindowIcon(app_icon if not app_icon.isNull() else icon("utilities-terminal"))
-    if not shutil.which("docker"):
-        QMessageBox.critical(None, APP_NAME, "docker komutu bulunamadı. Önce Docker CLI'yı kurun.")
+    app_icon = icon("konteyner") if IS_LINUX else QIcon()
+    if app_icon.isNull() and (RES_DIR / "konteyner.svg").exists():
+        app_icon = QIcon(str(RES_DIR / "konteyner.svg"))
+    app.setWindowIcon(app_icon)
+
+    found = find_docker()
+    if found:
+        DOCKER = found
+        # docker'ın yanındaki yardımcılar (credential helper vb.) da bulunabilsin
+        os.environ["PATH"] = os.pathsep.join([str(Path(found).parent),
+                                              os.environ.get("PATH", "")])
+    if "--self-test" in sys.argv[1:]:
+        return self_test(app)
+    if not found:
+        QMessageBox.critical(None, APP_NAME, "docker komutu bulunamadı.\n\n"
+                             "Docker Desktop, OrbStack ya da Docker Engine kurulu olmalı.")
         return 1
     win = MainWindow()
     win.show()

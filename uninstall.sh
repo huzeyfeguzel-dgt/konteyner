@@ -1,7 +1,9 @@
 #!/bin/sh
 set -eu
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
 rm -f "${XDG_BIN_HOME:-$HOME/.local/bin}/konteyner" \
-      "${XDG_DATA_HOME:-$HOME/.local/share}/applications/konteyner.desktop" \
-      "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/konteyner.svg"
+      "$data/applications/konteyner.desktop" \
+      "$data/icons/hicolor/scalable/apps/konteyner.svg"
+rm -rf "$data/konteyner"
 command -v kbuildsycoca6 >/dev/null && kbuildsycoca6 >/dev/null 2>&1 || true
 echo "Kaldırıldı. Hazır ayarlar ~/.config/konteyner/ altında duruyor."

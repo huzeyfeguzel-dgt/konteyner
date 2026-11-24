@@ -12,11 +12,12 @@ Arka planda yalnızca `docker` CLI'ı çağırır. Docker Desktop, OrbStack, Ran
 
 ## Özellikler
 
-- **Konteynerler:** listeleme, compose projelerine göre gruplama, süzme, başlat/durdur/yeniden başlat/duraklat, kaldır, `container prune`
-- **Günlükler:** `docker logs -f` çıktısı canlı akan bir pencerede gösterilir (çift tık veya Ctrl+L)
+- **Konteynerler:** Docker Desktop'taki gibi onay kutulu liste. Compose projeleri gruplanır, grubun kutusu içindeki bütün konteynerleri seçer. Bir şey seçilince toplu başlat/durdur/yeniden başlat/kaldır çubuğu belirir. Her satırın sonunda başlat/durdur ve kaldır düğmeleri, yayınlanan portlar için tıklanabilir bağlantılar var. Ayrıca `container prune`.
+- **Ayrıntı paneli:** listede bir satıra tıklayınca sağda açılır. *Genel* sekmesi durumu, imajı, portları, komutu, ağları, birimleri ve ortam değişkenlerini gösterir. *Günlükler* sekmesi `docker logs -f` çıktısını canlı akıtır, *İncele* sekmesi ham `docker inspect` çıktısını gösterir.
+- **Günlükler:** ayrıntı panelinde ya da ayrı bir pencerede (Ctrl+L)
 - **Terminal:** konteyner içinde `bash`/`sh` açar (Ctrl+E). Linux'ta Konsole, macOS'ta Terminal.app, Windows'ta Windows Terminal ya da cmd kullanılır.
 - **Tarayıcıda aç:** yayınlanan portu `http://localhost:PORT` olarak açar (Ctrl+B)
-- **İmajlar:** listeleme, `pull`, kaldırma, seçili imajdan çalıştırma, `image prune`
+- **İmajlar:** onay kutulu liste ve arama, `pull`, toplu kaldırma, seçili imajdan çalıştırma, `image prune`
 - **Çalıştırma penceresi:** port, ortam değişkeni, birim, restart politikası ve `--rm` alanları var. Komutun `docker run …` hali canlı önizlenir. Kip olarak arka plan (`-d`) ya da terminalde etkileşimli (`-it`) seçilebilir.
 - **Hazır ayarlar:** sık kullanılan `docker run` komutları kaydedilir ve çift tıkla çalıştırılır
 - `docker events` dinlendiği için liste kendiliğinden güncellenir

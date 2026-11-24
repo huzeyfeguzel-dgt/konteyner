@@ -8,6 +8,7 @@ gelen tek renkli SVG setinden gelir.
 """
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
@@ -15,18 +16,20 @@ import shlex
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from PySide6.QtCore import (QLibraryInfo, QLocale, QObject, QProcess, QSettings, QSize,
-                            QStandardPaths, Qt, QTimer, QTranslator, QUrl)
-from PySide6.QtGui import (QAction, QDesktopServices, QFontDatabase, QIcon,
-                           QKeySequence, QPalette, QPixmap, QTextCursor)
+                            QPointF, QStandardPaths, Qt, QTimer, QTranslator, QUrl, Signal)
+from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFontDatabase, QIcon,
+                           QKeySequence, QPainter, QPalette, QPixmap, QTextCursor)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
-    QDialogButtonBox, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog,
+    QDialogButtonBox, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
-    QMessageBox, QPlainTextEdit, QPushButton, QTabWidget, QToolBar,
-    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSplitter,
+    QStackedWidget, QTabWidget, QToolBar, QToolButton, QTreeWidget, QTreeWidgetItem,
+    QVBoxLayout, QWidget)
 
 APP_ID = "konteyner"
 APP_NAME = "Konteyner"
@@ -42,6 +45,68 @@ COMPOSE_LABEL = "com.docker.compose.project"
 ID_ROLE = Qt.UserRole
 STATE_ROLE = Qt.UserRole + 1
 PORTS_ROLE = Qt.UserRole + 2
+GROUP_ROLE = Qt.UserRole + 3
+STATE_TEXT = {"running": "Çalışıyor", "exited": "Durdu", "paused": "Duraklatıldı",
+              "created": "Oluşturuldu", "restarting": "Yeniden başlıyor",
+              "removing": "Kaldırılıyor", "dead": "Ölü"}
+ACTIVE_STATES = ("running", "paused", "restarting")
+
+
+STATE_COLORS = {"running": "#2da44e", "paused": "#d4a72c", "restarting": "#d4a72c",
+                "dead": "#cf222e"}
+STOPPED_COLOR = "#8c959f"
+_dot_cache: dict[str, QIcon] = {}
+
+
+def state_dot(state: str) -> QIcon:
+    """Docker Desktop'taki gibi durum rengini gösteren küçük nokta ikonu."""
+    color = STATE_COLORS.get(state, STOPPED_COLOR)
+    if color not in _dot_cache:
+        ic = QIcon()
+        for size in (16, 32):
+            pm = QPixmap(size, size)
+            pm.fill(Qt.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(color))
+            r = size * 0.28
+            p.drawEllipse(QPointF(size / 2, size / 2), r, r)
+            p.end()
+            ic.addPixmap(pm)
+        _dot_cache[color] = ic
+    return _dot_cache[color]
+
+
+def dim_color(widget: QWidget) -> str:
+    """Soluk yazı rengi (rich text için opak hex)."""
+    pal = widget.palette()
+    a, b = pal.color(QPalette.WindowText), pal.color(QPalette.Window)
+    mix = lambda x, y: round(x * 0.55 + y * 0.45)
+    return QColor(mix(a.red(), b.red()), mix(a.green(), b.green()),
+                  mix(a.blue(), b.blue())).name()
+
+
+def state_text(state: str, exit_code=None) -> str:
+    text = STATE_TEXT.get(state, state)
+    return f"{text} ({exit_code})" if state == "exited" and exit_code is not None else text
+
+
+def exit_code_from_status(status: str):
+    """'Exited (137) 2 hours ago' → 137"""
+    m = re.search(r"\((-?\d+)\)", status)
+    return int(m.group(1)) if m else None
+
+
+def fmt_time(stamp: str) -> str:
+    """Docker'ın UTC zaman damgasını yerel saate çevirir; boş tarih için ''."""
+    if not stamp or stamp.startswith("0001-"):
+        return ""
+    try:
+        dt = datetime.fromisoformat(stamp[:19]).replace(tzinfo=timezone.utc).astimezone()
+    except ValueError:
+        return stamp
+    return dt.strftime("%d.%m.%Y %H:%M:%S")
 
 
 _icon_cache: dict[tuple[str, str], QIcon] = {}
@@ -184,6 +249,14 @@ def compact_ports(ports: str) -> str:
     parts = [p.strip() for p in ports.split(",") if p.strip()]
     keep = [p for p in parts if not (p.startswith(":::") or p.startswith("[::]:"))]
     return ", ".join(p.removeprefix("0.0.0.0:") for p in keep)
+
+
+def tool_button(action: QAction, text=True) -> QToolButton:
+    """Eyleme bağlı, kenarlıksız düğme."""
+    b = QToolButton(autoRaise=True)
+    b.setDefaultAction(action)
+    b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon if text else Qt.ToolButtonIconOnly)
+    return b
 
 
 def ask(parent, title: str, text: str) -> bool:
@@ -347,6 +420,457 @@ class OutputDialog(QDialog):
             self.proc.kill()
             self.proc.waitForFinished(1000)
         super().closeEvent(ev)
+
+
+# --------------------------------------------------------------------------- #
+# Onay kutulu liste (Docker Desktop tarzı çoklu seçim)
+# --------------------------------------------------------------------------- #
+class CheckTree(QTreeWidget):
+    """İlk sütunda onay kutuları olan liste.
+
+    Onaylı öğelerin kimlikleri (ID_ROLE) liste yeniden doldurulduğunda korunur.
+    Kimliği olmayan öğeler (compose grupları) altlarındakileri toplu seçer.
+    """
+    checkedChanged = Signal()
+
+    def __init__(self, headers: list[str]):
+        super().__init__()
+        self.checked: set[str] = set()
+        self.filling = False
+        self.setHeaderLabels(headers)
+        self.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.setAlternatingRowColors(True)
+        self.setUniformRowHeights(True)
+        self.setSortingEnabled(True)
+        self.sortByColumn(0, Qt.AscendingOrder)
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.header().setStretchLastSection(True)
+        self.itemChanged.connect(self._changed)
+
+    def leaves(self, visible_only=False) -> list[QTreeWidgetItem]:
+        out = []
+
+        def walk(it):
+            if visible_only and it.isHidden():
+                return
+            if it.data(0, ID_ROLE):
+                out.append(it)
+            for i in range(it.childCount()):
+                walk(it.child(i))
+        for i in range(self.topLevelItemCount()):
+            walk(self.topLevelItem(i))
+        return out
+
+    def checked_items(self) -> list[QTreeWidgetItem]:
+        return [it for it in self.leaves() if it.data(0, ID_ROLE) in self.checked]
+
+    def prepare(self, it: QTreeWidgetItem, group=False):
+        """Öğeyi onaylanabilir yapar; önceki onay durumunu geri yükler."""
+        flags = it.flags() | Qt.ItemIsUserCheckable
+        if group:
+            flags |= Qt.ItemIsAutoTristate
+        it.setFlags(flags)
+        on = not group and it.data(0, ID_ROLE) in self.checked
+        it.setCheckState(0, Qt.Checked if on else Qt.Unchecked)
+
+    def begin_fill(self):
+        self.filling = True
+        self.setSortingEnabled(False)
+        self.clear()
+
+    def end_fill(self):
+        self.setSortingEnabled(True)
+        self.checked &= {it.data(0, ID_ROLE) for it in self.leaves()}
+        self.filling = False
+        self.checkedChanged.emit()
+
+    def set_all(self, on: bool, visible_only=True):
+        self.filling = True
+        for it in self.leaves(visible_only):
+            it.setCheckState(0, Qt.Checked if on else Qt.Unchecked)
+        self.filling = False
+        self._changed(None, 0)
+
+    def _changed(self, _it, col):
+        if self.filling or col != 0:
+            return
+        new = {it.data(0, ID_ROLE) for it in self.leaves() if it.checkState(0) == Qt.Checked}
+        if new != self.checked:
+            self.checked = new
+            self.checkedChanged.emit()
+
+
+class SelectAllBox(QCheckBox):
+    """Listenin üstündeki 'tümünü seç' kutusu; görünür öğelere göre üç durumlu."""
+
+    def __init__(self, tree: CheckTree):
+        super().__init__()
+        self.tree = tree
+        self.setTristate(True)
+        self.setToolTip("Tümünü seç")
+        self.clicked.connect(self._clicked)
+        tree.checkedChanged.connect(self.sync)
+
+    def _clicked(self):
+        vis = self.tree.leaves(visible_only=True)
+        all_on = bool(vis) and all(it.data(0, ID_ROLE) in self.tree.checked for it in vis)
+        self.tree.set_all(not all_on)
+        self.sync()
+
+    def sync(self):
+        vis = self.tree.leaves(visible_only=True)
+        n = sum(it.data(0, ID_ROLE) in self.tree.checked for it in vis)
+        self.setCheckState(Qt.Unchecked if n == 0 else
+                           Qt.Checked if n == len(vis) else Qt.PartiallyChecked)
+
+
+# --------------------------------------------------------------------------- #
+# Konteyner ayrıntı paneli
+# --------------------------------------------------------------------------- #
+class ElidedLabel(QLabel):
+    """Sığmayan düz metni '…' ile kısaltan etiket.
+
+    En küçük genişliği metnin uzunluğuna bağlı değildir; böylece uzun bir konteyner
+    ya da imaj adı ayrıntı panelini genişlemeye zorlamaz. Tam metin ipucunda görünür.
+    """
+
+    def __init__(self, text="", parent=None):
+        super().__init__(parent)
+        self._full = ""
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setText(text)
+
+    def setText(self, text: str):
+        self._full = text
+        self.setToolTip(text)
+        self._elide()
+
+    def text(self) -> str:
+        return self._full
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, super().minimumSizeHint().height())
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._elide()
+
+    def _elide(self):
+        super().setText(self.fontMetrics().elidedText(self._full, Qt.ElideRight,
+                                                      max(self.width(), 0)))
+
+
+class ContainerDetails(QWidget):
+    """Seçili konteynerin özeti, canlı günlükleri ve ham inspect çıktısı."""
+    requested = Signal(str)  # start | stop | restart | remove | shell | browser | logs_window
+    TAB_INFO, TAB_LOGS, TAB_RAW = range(3)
+
+    def __init__(self, docker: Docker, parent=None):
+        super().__init__(parent)
+        self.docker = docker
+        self.cid: str | None = None
+        self._log_cid: str | None = None
+        self._running = False
+        self._toggle_verb = "start"
+        self.log_proc: QProcess | None = None
+
+        self.title = ElidedLabel()
+        f = self.title.font()
+        f.setPointSizeF(f.pointSizeF() * 1.3)
+        f.setBold(True)
+        self.title.setFont(f)
+        # Alt başlık: kısa durum metni + kısaltılabilir imaj adı
+        self.status_label = QLabel()
+        self.subtitle = ElidedLabel()
+        self.subtitle.setForegroundRole(QPalette.PlaceholderText)
+
+        def btn(verb, icons, tip):
+            b = QToolButton(autoRaise=True)
+            b.setIcon(icon(*icons))
+            b.setToolTip(tip)
+            b.setIconSize(QSize(18, 18))
+            b.clicked.connect(lambda: self.requested.emit(
+                self._toggle_verb if verb == "toggle" else verb))
+            return b
+        self.b_toggle = btn("toggle", ("media-playback-start",), "Başlat")
+        self.b_restart = btn("restart", ("view-refresh", "system-reboot"), "Yeniden başlat")
+        self.b_shell = btn("shell", ("utilities-terminal", "konsole"), "Terminal aç")
+        self.b_browser = btn("browser", ("internet-web-browser", "applications-internet"),
+                             "Tarayıcıda aç")
+        self.b_remove = btn("remove", ("edit-delete", "delete"), "Kaldır")
+
+        head = QHBoxLayout()
+        names = QVBoxLayout()
+        names.setSpacing(2)
+        names.addWidget(self.title)
+        sub = QHBoxLayout()
+        sub.setSpacing(6)
+        sub.addWidget(self.status_label)
+        sub.addWidget(self.subtitle, 1)
+        names.addLayout(sub)
+        head.addLayout(names, 1)
+        for b in (self.b_toggle, self.b_restart, self.b_shell, self.b_browser, self.b_remove):
+            head.addWidget(b, 0, Qt.AlignTop)
+
+        # Genel
+        self.info = QLabel()
+        self.info.setTextFormat(Qt.RichText)
+        self.info.setWordWrap(True)
+        self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.info.setOpenExternalLinks(True)
+        self.info.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        self.info.setContentsMargins(8, 8, 8, 8)
+        self.info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        scroll = QScrollArea(widgetResizable=True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(self.info)
+
+        # Günlükler
+        mono = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+        self.log_view = QPlainTextEdit(readOnly=True)
+        self.log_view.setFont(mono)
+        self.log_view.setMaximumBlockCount(5000)
+        self.log_view.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.follow = QCheckBox("Sona kaydır", checked=True)
+        wrap = QCheckBox("Satır kaydır")
+        wrap.toggled.connect(lambda on: self.log_view.setLineWrapMode(
+            QPlainTextEdit.WidgetWidth if on else QPlainTextEdit.NoWrap))
+        detach = QPushButton(icon("text-x-log", "document-preview"), "Ayrı pencerede aç")
+        detach.clicked.connect(lambda: self.requested.emit("logs_window"))
+        logs = QWidget()
+        ll = QVBoxLayout(logs)
+        ll.setContentsMargins(0, 4, 0, 0)
+        ll.addWidget(self.log_view, 1)
+        bar = QHBoxLayout()
+        bar.addWidget(self.follow)
+        bar.addWidget(wrap)
+        bar.addStretch()
+        bar.addWidget(detach)
+        ll.addLayout(bar)
+
+        # İncele
+        self.raw = QPlainTextEdit(readOnly=True)
+        self.raw.setFont(mono)
+        self.raw.setLineWrapMode(QPlainTextEdit.NoWrap)
+
+        self.tabs = QTabWidget(documentMode=True)
+        self.tabs.addTab(scroll, "Genel")
+        self.tabs.addTab(logs, "Günlükler")
+        self.tabs.addTab(self.raw, "İncele")
+        self.tabs.currentChanged.connect(lambda _i: self._sync_logs())
+
+        content = QWidget()
+        cl = QVBoxLayout(content)
+        cl.setContentsMargins(10, 8, 6, 0)
+        cl.addLayout(head)
+        cl.addWidget(self.tabs, 1)
+
+        placeholder = QLabel("Ayrıntılarını görmek için listeden bir konteyner seç.")
+        placeholder.setAlignment(Qt.AlignCenter)
+        placeholder.setWordWrap(True)
+        placeholder.setForegroundRole(QPalette.PlaceholderText)
+
+        self.stack = QStackedWidget()
+        self.stack.addWidget(placeholder)
+        self.stack.addWidget(content)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.stack)
+
+    # -- gösterim --------------------------------------------------------- #
+    def clear(self):
+        self.cid = None
+        self._stop_logs()
+        self._log_cid = None
+        self.stack.setCurrentIndex(0)
+
+    def show_container(self, cid: str, name: str):
+        if cid != self.cid:
+            self.cid = cid
+            self._running = False
+            self._stop_logs()
+            self._log_cid = None
+            self.log_view.clear()
+            self.raw.clear()
+            self.title.setText(name)
+            self.status_label.clear()
+            self.subtitle.setText("")
+            self.info.clear()
+            for i in (self.TAB_LOGS, self.TAB_RAW):
+                self.tabs.setTabEnabled(i, True)
+            self.stack.setCurrentIndex(1)
+            self._sync_logs()
+        self.docker.run(["inspect", cid],
+                        lambda ok, out, _err, cid=cid: self._inspected(cid, ok, out))
+
+    def show_group(self, name: str, members: list[tuple[str, str, str]]):
+        """members: (ad, durum, imaj)"""
+        self.clear()
+        self.stack.setCurrentIndex(1)
+        self.tabs.setCurrentIndex(self.TAB_INFO)
+        for i in (self.TAB_LOGS, self.TAB_RAW):
+            self.tabs.setTabEnabled(i, False)
+        up = sum(s == "running" for _n, s, _i in members)
+        self.title.setText(name)
+        self.status_label.setText(f"Compose projesi · {up}/{len(members)} çalışıyor")
+        self.subtitle.setText("")
+        rows = "".join(
+            f"<tr><td>{self._dot(s)} {html.escape(n)}</td>"
+            f"<td style='color:{self._dim()}'>{html.escape(state_text(s))}</td>"
+            f"<td style='color:{self._dim()}'>{html.escape(i)}</td></tr>"
+            for n, s, i in sorted(members))
+        self.info.setText(f"<table cellspacing=0 cellpadding=4>{rows}</table>")
+        self._set_buttons(any(s in ACTIVE_STATES for _n, s, _i in members), False, group=True)
+
+    def show_logs(self):
+        if self.cid:
+            self.tabs.setCurrentIndex(self.TAB_LOGS)
+
+    def _dim(self) -> str:
+        return dim_color(self)
+
+    @staticmethod
+    def _dot(state: str) -> str:
+        return f"<span style='color:{STATE_COLORS.get(state, STOPPED_COLOR)}'>●</span>"
+
+    def _set_buttons(self, active: bool, has_ports: bool, group=False):
+        self._toggle_verb = "stop" if active else "start"
+        self.b_toggle.setIcon(icon("media-playback-stop" if active else "media-playback-start"))
+        self.b_toggle.setToolTip("Durdur" if active else "Başlat")
+        self.b_shell.setVisible(not group)
+        self.b_browser.setVisible(not group)
+        self.b_shell.setEnabled(self._running)
+        self.b_browser.setEnabled(self._running and has_ports)
+
+    def _inspected(self, cid: str, ok: bool, out: str):
+        if cid != self.cid or not ok:
+            return
+        try:
+            d = json.loads(out)[0]
+        except (json.JSONDecodeError, IndexError, TypeError):
+            return
+        raw = json.dumps(d, indent=2, ensure_ascii=False)
+        if raw != self.raw.toPlainText():
+            pos = self.raw.verticalScrollBar().value()
+            self.raw.setPlainText(raw)
+            self.raw.verticalScrollBar().setValue(pos)
+        self._render(d)
+
+    def _render(self, d: dict):
+        e = html.escape
+        dim = self._dim()
+        cfg = d.get("Config") or {}
+        st = d.get("State") or {}
+        hc = d.get("HostConfig") or {}
+        ns = d.get("NetworkSettings") or {}
+        state = st.get("Status", "")
+        running = state == "running"
+        if running and not self._running and self._log_cid == self.cid:
+            self._log_cid = None  # durmuş konteyner yeniden başladı: günlüğü yeniden bağla
+        self._running = running
+
+        self.title.setText(d.get("Name", "").lstrip("/"))
+        self.status_label.setText(f"{self._dot(state)} {e(state_text(state, st.get('ExitCode')))} ·")
+        self.subtitle.setText(cfg.get("Image", ""))
+
+        rows: list[tuple[str, str]] = []
+
+        def row(key, value):
+            if value:
+                rows.append((key, value))
+
+        when = ""
+        if running or state == "paused":
+            when = f"başladı: {fmt_time(st.get('StartedAt', ''))}"
+        elif fmt_time(st.get("FinishedAt", "")):
+            when = f"durdu: {fmt_time(st.get('FinishedAt', ''))}"
+        row("Durum", e(state_text(state, st.get("ExitCode")))
+            + (f" <span style='color:{dim}'>· {e(when)}</span>" if when else ""))
+        health = (st.get("Health") or {}).get("Status")
+        row("Sağlık", e(health or ""))
+        row("İmaj", e(cfg.get("Image", "")))
+        row("ID", f"<code>{e(d.get('Id', '')[:12])}</code>")
+        row("Oluşturulma", e(fmt_time(d.get("Created", ""))))
+
+        ports, host_ports = [], []
+        live = ns.get("Ports") or {}
+        for cport, binds in sorted((live or hc.get("PortBindings") or {}).items()):
+            hps = sorted({b.get("HostPort") for b in binds or [] if b.get("HostPort")}, key=int)
+            for hp in hps:
+                if running:
+                    host_ports.append(hp)
+                    ports.append(f"<a href='http://localhost:{hp}'>localhost:{hp}</a>"
+                                 f" → {e(cport)}")
+                else:
+                    ports.append(f"{hp} → {e(cport)}")
+            if not hps:
+                ports.append(f"{e(cport)} <span style='color:{dim}'>(yayınlanmamış)</span>")
+        row("Portlar", "<br>".join(ports))
+
+        cmd = [*(cfg.get("Entrypoint") or []), *(cfg.get("Cmd") or [])]
+        row("Komut", f"<code>{e(shlex.join(cmd))}</code>" if cmd else "")
+        policy = (hc.get("RestartPolicy") or {}).get("Name") or "no"
+        row("Yeniden başlatma", e(policy))
+        labels = cfg.get("Labels") or {}
+        if labels.get(COMPOSE_LABEL):
+            svc = labels.get("com.docker.compose.service", "")
+            row("Compose", e(labels[COMPOSE_LABEL]) + (f" / {e(svc)}" if svc else ""))
+        nets = []
+        for name, n in (ns.get("Networks") or {}).items():
+            ip = (n or {}).get("IPAddress")
+            nets.append(e(name) + (f" <span style='color:{dim}'>({e(ip)})</span>" if ip else ""))
+        row("Ağlar", ", ".join(nets))
+        mounts = []
+        for m in d.get("Mounts") or []:
+            src = m.get("Name") if m.get("Type") == "volume" else m.get("Source")
+            ro = "" if m.get("RW", True) else f" <span style='color:{dim}'>(salt okunur)</span>"
+            mounts.append(f"<code>{e(src or '')}</code> → <code>{e(m.get('Destination', ''))}</code>{ro}")
+        row("Birimler", "<br>".join(mounts))
+        row("Ortam", "<br>".join(f"<code>{e(v)}</code>" for v in cfg.get("Env") or []))
+
+        body = "".join(
+            f"<tr><td style='color:{dim}; white-space:nowrap; padding-right:14px'>{k}</td>"
+            f"<td>{v}</td></tr>" for k, v in rows)
+        self.info.setText(f"<table cellspacing=0 cellpadding=4>{body}</table>")
+        self._set_buttons(state in ACTIVE_STATES, bool(host_ports))
+        self._sync_logs()
+
+    # -- günlükler -------------------------------------------------------- #
+    def _sync_logs(self):
+        want = self.cid is not None and self.tabs.currentIndex() == self.TAB_LOGS
+        if not want:
+            self._stop_logs()
+            self._log_cid = None
+            return
+        if self._log_cid == self.cid:
+            return  # akış sürüyor ya da durmuş konteynerin günlüğü zaten gösterildi
+        self._stop_logs()
+        self.log_view.clear()
+        p = QProcess(self)
+        p.setProcessChannelMode(QProcess.MergedChannels)
+        p.readyRead.connect(lambda: self._append_logs(p))
+        p.start(DOCKER, ["logs", "-f", "--tail", "500", self.cid])
+        self.log_proc = p
+        self._log_cid = self.cid
+
+    def _append_logs(self, p: QProcess):
+        if p is not self.log_proc:
+            return
+        text = bytes(p.readAll()).decode(errors="replace").replace("\r\n", "\n")
+        cur = QTextCursor(self.log_view.document())
+        cur.movePosition(QTextCursor.End)
+        cur.insertText(text)
+        if self.follow.isChecked():
+            sb = self.log_view.verticalScrollBar()
+            sb.setValue(sb.maximum())
+
+    def _stop_logs(self):
+        p, self.log_proc = self.log_proc, None
+        if p is not None:
+            p.blockSignals(True)
+            p.kill()
+            p.waitForFinished(500)
+            p.deleteLater()
 
 
 # --------------------------------------------------------------------------- #
@@ -531,17 +1055,22 @@ class MainWindow(QMainWindow):
 
         self.tabs = QTabWidget(documentMode=True)
         self.setCentralWidget(self.tabs)
+        self._build_actions()
         self._build_containers_tab()
         self._build_images_tab()
         self._build_presets_tab()
-        self._build_actions()
         self._build_toolbar_and_menus()
 
         self.statusBar().showMessage("Hazır")
         self.restoreGeometry(self.settings.value("geometry", b""))
         if not self.settings.contains("geometry"):
-            self.resize(1100, 640)
-        self.show_all.setChecked(self.settings.value("showAll", True, type=bool))
+            self.resize(1200, 700)
+        if self.settings.contains("splitter"):
+            self.splitter.restoreState(self.settings.value("splitter"))
+        else:
+            self.splitter.setSizes([700, 500])
+        self.only_running.setChecked(not self.settings.value("showAll", True, type=bool))
+        self.only_running.toggled.connect(self._on_only_running)
         self.tabs.currentChanged.connect(self._update_actions)
 
         # docker events → otomatik yenileme (300 ms gecikmeli birleştirme)
@@ -551,57 +1080,114 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     # -- arayüz kurulumu -------------------------------------------------- #
-    def _make_tree(self, headers: list[str]) -> QTreeWidget:
-        t = QTreeWidget()
-        t.setHeaderLabels(headers)
-        t.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        t.setAlternatingRowColors(True)
-        t.setUniformRowHeights(True)
-        t.setSortingEnabled(True)
-        t.sortByColumn(0, Qt.AscendingOrder)
-        t.setContextMenuPolicy(Qt.CustomContextMenu)
-        t.header().setStretchLastSection(True)
-        t.itemSelectionChanged.connect(self._update_actions)
-        return t
+    def _selection_bar(self, tree: CheckTree, bulk_actions: list[QAction],
+                       extra: list[QWidget]) -> tuple[QVBoxLayout, SelectAllBox]:
+        """Üstte [☐ tümü] [süzgeç…]; bir şey seçilince altında
+        [N seçili · toplu işlemler · seçimi kaldır] satırı belirir."""
+        top = QVBoxLayout()
+        top.setContentsMargins(8, 6, 6, 2)
+        top.setSpacing(4)
+        row = QHBoxLayout()
+        sel_all = SelectAllBox(tree)
+        bulk = QWidget()
+        bl = QHBoxLayout(bulk)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(2)
+        count = QLabel()
+        bl.addWidget(count)
+        bl.addSpacing(6)
+        for a in bulk_actions:
+            bl.addWidget(tool_button(a))
+        clear = QToolButton(autoRaise=True, text="Seçimi kaldır")
+        clear.setIcon(icon("edit-clear"))
+        clear.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        clear.clicked.connect(lambda: tree.set_all(False, visible_only=False))
+        bl.addWidget(clear)
+        bulk.setVisible(False)
+
+        def sync():
+            n = len(tree.checked)
+            count.setText(f"<b>{n}</b> seçili")
+            bulk.setVisible(n > 0)
+            self._update_actions()
+        tree.checkedChanged.connect(sync)
+        bl.addStretch()
+        row.addWidget(sel_all)
+        for w in extra:
+            row.addWidget(w, 1 if isinstance(w, QLineEdit) else 0)
+        top.addLayout(row)
+        top.addWidget(bulk)
+        return top, sel_all
 
     def _build_containers_tab(self):
-        w = QWidget()
-        lay = QVBoxLayout(w)
-        lay.setContentsMargins(0, 0, 0, 0)
-        top = QHBoxLayout()
-        top.setContentsMargins(6, 6, 6, 0)
-        self.filter = QLineEdit(placeholderText="Ada veya imaja göre süz…", clearButtonEnabled=True)
+        self.ctree = CheckTree(["Ad", "İmaj", "Durum", "Portlar", "Oluşturulma", ""])
+        self.ctree.setRootIsDecorated(True)
+        self.ctree.itemDoubleClicked.connect(self._container_double_clicked)
+        self.ctree.itemClicked.connect(self._container_clicked)
+        self.ctree.customContextMenuRequested.connect(self._container_menu)
+        self.ctree.currentItemChanged.connect(self._on_current_container)
+        self.ctree.itemSelectionChanged.connect(self._update_actions)
+        h = self.ctree.header()
+        h.setStretchLastSection(False)
+        h.setSectionResizeMode(0, QHeaderView.Stretch)
+        for col, width in ((1, 160), (2, 110), (3, 95), (4, 115), (5, 56)):
+            h.resizeSection(col, width)
+        h.setSectionResizeMode(5, QHeaderView.Fixed)
+        h.setMinimumSectionSize(40)
+
+        self.filter = QLineEdit(placeholderText="Ara…", clearButtonEnabled=True)
         self.filter.addAction(icon("search", "edit-find"), QLineEdit.LeadingPosition)
         self.filter.textChanged.connect(self._apply_filter)
-        self.show_all = QCheckBox("Durmuş olanları da göster")
-        self.show_all.toggled.connect(self._on_show_all)
-        top.addWidget(self.filter, 1)
-        top.addWidget(self.show_all)
-        lay.addLayout(top)
+        self.only_running = QCheckBox("Yalnızca çalışanlar")
+        top, self.c_selall = self._selection_bar(
+            self.ctree, [self.a_start, self.a_stop, self.a_restart, self.a_remove],
+            [self.filter, self.only_running])
 
-        self.ctree = self._make_tree(["Ad", "Durum", "İmaj", "Portlar", "Oluşturulma", "ID"])
-        self.ctree.setRootIsDecorated(True)
-        self.ctree.itemDoubleClicked.connect(lambda it, _c: it.data(0, ID_ROLE) and self.logs())
-        self.ctree.customContextMenuRequested.connect(self._container_menu)
-        h = self.ctree.header()
-        for col, width in ((0, 260), (1, 170), (2, 240), (3, 180), (4, 110)):
-            h.resizeSection(col, width)
+        left = QWidget()
+        lay = QVBoxLayout(left)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addLayout(top)
         lay.addWidget(self.ctree)
-        self.tabs.addTab(w, icon("server-database", "application-x-executable"), "Konteynerler")
+
+        self.details = ContainerDetails(self.docker)
+        self.details.requested.connect(self._details_action)
+        self.splitter = QSplitter(Qt.Horizontal)
+        self.splitter.addWidget(left)
+        self.splitter.addWidget(self.details)
+        self.splitter.setStretchFactor(0, 3)
+        self.splitter.setStretchFactor(1, 2)
+        self.splitter.setChildrenCollapsible(False)
+        self.tabs.addTab(self.splitter, icon("server-database", "application-x-executable"),
+                         "Konteynerler")
 
     def _build_images_tab(self):
-        self.itree = self._make_tree(["Depo", "Etiket", "Boyut", "Oluşturulma", "Kullanan", "ID"])
+        self.itree = CheckTree(["Depo", "Etiket", "Boyut", "Oluşturulma", "Kullanımda", "ID"])
         self.itree.setRootIsDecorated(False)
         self.itree.itemDoubleClicked.connect(lambda *_: self.run_from_image())
         self.itree.customContextMenuRequested.connect(self._image_menu)
+        self.itree.itemSelectionChanged.connect(self._update_actions)
         h = self.itree.header()
-        for col, width in ((0, 320), (1, 140), (2, 100), (3, 140), (4, 80)):
+        for col, width in ((0, 320), (1, 140), (2, 100), (3, 140), (4, 90)):
             h.resizeSection(col, width)
-        self.tabs.addTab(self.itree, icon("package-x-generic", "application-x-archive"), "İmajlar")
+        self.ifilter = QLineEdit(placeholderText="Ara…", clearButtonEnabled=True)
+        self.ifilter.addAction(icon("search", "edit-find"), QLineEdit.LeadingPosition)
+        self.ifilter.textChanged.connect(self._apply_image_filter)
+        top, self.i_selall = self._selection_bar(self.itree, [self.a_rmi], [self.ifilter])
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addLayout(top)
+        lay.addWidget(self.itree)
+        self.tabs.addTab(w, icon("package-x-generic", "application-x-archive"), "İmajlar")
 
     def _build_presets_tab(self):
         w = QWidget()
         lay = QVBoxLayout(w)
+        bar = QHBoxLayout()
+        for a in (self.a_p_new, self.a_p_run, self.a_p_edit, self.a_p_del):
+            bar.addWidget(tool_button(a))
+        bar.addStretch()
+        lay.addLayout(bar)
         self.plist = QListWidget()
         self.plist.setIconSize(QSize(32, 32))
         self.plist.setSpacing(2)
@@ -674,15 +1260,32 @@ class MainWindow(QMainWindow):
             tb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         tb.setMovable(False)
         self.addToolBar(tb)
-        for a in (self.a_run, None, self.a_start, self.a_stop, self.a_restart, None,
-                  self.a_logs, self.a_shell, self.a_browser, None, self.a_remove, None,
-                  self.a_pull, self.a_refresh):
-            tb.addSeparator() if a is None else tb.addAction(a)
-        # Uzun etiketler araç çubuğunu kalabalıklaştırmasın: bazıları yalnızca ikon
-        for a in (self.a_restart, self.a_remove, self.a_refresh, self.a_browser):
-            btn = tb.widgetForAction(a)
-            if btn:
-                btn.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        tb.addAction(self.a_run)
+        tb.addAction(self.a_pull)
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        tb.addWidget(spacer)
+        tb.addAction(self.a_refresh)
+        btn = tb.widgetForAction(self.a_refresh)
+        if btn:
+            btn.setToolButtonStyle(Qt.ToolButtonIconOnly)
+
+        # Kısayollar menü çubuğu olmadan da çalışsın
+        self.addActions([a for name, a in vars(self).items()
+                         if name.startswith("a_") and isinstance(a, QAction)])
+        if not IS_MAC:
+            # Sade görünüm: menü çubuğu yerine sağ üstte tek bir menü düğmesi
+            self.menuBar().hide()
+            menu = QMenu(self)
+            for a in (self.a_run, self.a_pull, None, self.a_prune, self.a_prune_img, None,
+                      self.a_about, self.a_quit):
+                menu.addSeparator() if a is None else menu.addAction(a)
+            more = QToolButton(autoRaise=True, toolTip="Menü")
+            more.setIcon(icon("application-menu", "open-menu"))
+            more.setPopupMode(QToolButton.InstantPopup)
+            more.setMenu(menu)
+            tb.addWidget(more)
+            return
 
         mb = self.menuBar()
         m = mb.addMenu("&Dosya")
@@ -719,41 +1322,52 @@ class MainWindow(QMainWindow):
     def _error(self, title: str, err: str):
         QMessageBox.warning(self, title, err.strip() or "Bilinmeyen hata")
 
-    def _selected_containers(self) -> list[QTreeWidgetItem]:
-        items = []
-        for it in self.ctree.selectedItems():
-            if it.data(0, ID_ROLE):
-                items.append(it)
-            else:  # compose grubu seçildiyse içindekiler
-                items += [it.child(i) for i in range(it.childCount())]
-        seen, out = set(), []
-        for it in items:
-            if it.data(0, ID_ROLE) not in seen:
-                seen.add(it.data(0, ID_ROLE))
-                out.append(it)
-        return out
+    def _target_containers(self) -> list[QTreeWidgetItem]:
+        """Toplu işlemlerin hedefi: onaylı konteynerler, yoksa listedeki geçerli satır."""
+        checked = self.ctree.checked_items()
+        if checked:
+            return checked
+        it = self.ctree.currentItem()
+        if it is None or not it.isSelected():
+            return []
+        if it.data(0, ID_ROLE):
+            return [it]
+        return [it.child(i) for i in range(it.childCount())]  # compose grubu
 
     def _current_container(self) -> QTreeWidgetItem | None:
-        sel = self._selected_containers()
-        return sel[0] if sel else None
+        """Ayrıntı panelinde gösterilen konteyner (tekil işlemler için)."""
+        it = self.ctree.currentItem()
+        if it is not None and it.data(0, ID_ROLE):
+            return it
+        checked = self.ctree.checked_items()
+        return checked[0] if len(checked) == 1 else None
+
+    def _target_images(self) -> list[QTreeWidgetItem]:
+        checked = self.itree.checked_items()
+        if checked:
+            return checked
+        it = self.itree.currentItem()
+        return [it] if it is not None and it.isSelected() else []
 
     def _update_actions(self):
-        sel = self._selected_containers()
+        if not hasattr(self, "plist"):
+            return  # kurulum sürüyor
+        sel = self._target_containers()
         states = {it.data(0, STATE_ROLE) for it in sel}
         any_sel = bool(sel)
-        running = "running" in states
         self.a_start.setEnabled(any_sel and bool(states - {"running"}))
-        self.a_stop.setEnabled(running or "paused" in states or "restarting" in states)
+        self.a_stop.setEnabled(bool(states & set(ACTIVE_STATES)))
         self.a_restart.setEnabled(any_sel)
-        self.a_pause.setEnabled(len(sel) == 1 and states & {"running", "paused"} != set())
         self.a_remove.setEnabled(any_sel)
-        self.a_logs.setEnabled(len(sel) == 1)
-        self.a_inspect.setEnabled(len(sel) == 1)
-        self.a_shell.setEnabled(len(sel) == 1 and running)
-        self.a_browser.setEnabled(len(sel) == 1 and running and bool(sel[0].data(0, PORTS_ROLE)))
-        img_sel = bool(self.itree.selectedItems())
-        self.a_rmi.setEnabled(img_sel)
-        self.a_run_image.setEnabled(len(self.itree.selectedItems()) == 1)
+        cur = self._current_container()
+        cur_state = cur.data(0, STATE_ROLE) if cur else None
+        self.a_pause.setEnabled(cur_state in ("running", "paused"))
+        self.a_logs.setEnabled(cur is not None)
+        self.a_inspect.setEnabled(cur is not None)
+        self.a_shell.setEnabled(cur_state == "running")
+        self.a_browser.setEnabled(cur_state == "running" and bool(cur.data(0, PORTS_ROLE)))
+        self.a_rmi.setEnabled(bool(self._target_images()))
+        self.a_run_image.setEnabled(self.itree.currentItem() is not None)
         p_sel = self.plist.currentItem() is not None and bool(self.plist.selectedItems())
         for a in (self.a_p_run, self.a_p_edit, self.a_p_del):
             a.setEnabled(p_sel)
@@ -786,84 +1400,161 @@ class MainWindow(QMainWindow):
     # -- yenileme --------------------------------------------------------- #
     def refresh(self):
         args = ["ps", "--format", "{{json .}}"]
-        if self.show_all.isChecked():
+        if not self.only_running.isChecked():
             args.insert(1, "-a")
         self.docker.json_lines(args, self._fill_containers)
         self.docker.json_lines(["images", "--format", "{{json .}}"], self._fill_images)
 
-    def _on_show_all(self, on):
-        self.settings.setValue("showAll", on)
+    def _on_only_running(self, on):
+        self.settings.setValue("showAll", not on)
         self.refresh()
+
+    def _row_buttons(self, items_fn, active: bool) -> QWidget:
+        """Satır sonundaki başlat/durdur ve kaldır düğmeleri."""
+        w = QWidget()
+        lay = QHBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        toggle = QToolButton(autoRaise=True)
+        toggle.setIcon(icon("media-playback-stop" if active else "media-playback-start"))
+        toggle.setToolTip("Durdur" if active else "Başlat")
+        verb = "stop" if active else "start"
+        toggle.clicked.connect(lambda: self.cmd_selected(verb, items_fn()))
+        delete = QToolButton(autoRaise=True, toolTip="Kaldır")
+        delete.setIcon(icon("edit-delete", "delete"))
+        delete.clicked.connect(lambda: self.remove_containers(items_fn()))
+        for b in (toggle, delete):
+            b.setIconSize(QSize(16, 16))
+            lay.addWidget(b)
+        lay.addStretch()
+        return w
 
     def _fill_containers(self, ok, rows, err):
         if not ok:
             self.statusBar().showMessage("Docker'a ulaşılamadı: " + err.strip().splitlines()[-1]
                                          if err.strip() else "Docker'a ulaşılamadı")
             return
-        selected = {it.data(0, ID_ROLE) for it in self._selected_containers()}
-        expanded = {self.ctree.topLevelItem(i).text(0) for i in range(self.ctree.topLevelItemCount())
-                    if self.ctree.topLevelItem(i).isExpanded()}
-        first_fill = self.ctree.topLevelItemCount() == 0
-        scroll = self.ctree.verticalScrollBar().value()
+        t = self.ctree
+        cur = t.currentItem()
+        cur_key = (cur.data(0, ID_ROLE) or cur.data(0, GROUP_ROLE)) if cur else None
+        expanded = {t.topLevelItem(i).data(0, GROUP_ROLE) for i in range(t.topLevelItemCount())
+                    if t.topLevelItem(i).isExpanded()}
+        first_fill = t.topLevelItemCount() == 0
+        scroll = t.verticalScrollBar().value()
+        dim = self.palette().placeholderText()
+        link = self.palette().link()
 
-        self.ctree.setSortingEnabled(False)
-        self.ctree.clear()
+        t.begin_fill()
         groups: dict[str, QTreeWidgetItem] = {}
+        new_current = None
         running_count = 0
         for r in rows:
             state = r.get("State", "")
+            cid = r.get("ID")
             running_count += state == "running"
-            labels = parse_labels(r.get("Labels", ""))
-            project = labels.get(COMPOSE_LABEL)
-            it = QTreeWidgetItem([r.get("Names", ""), r.get("Status", ""), r.get("Image", ""),
-                                  compact_ports(r.get("Ports", "")), r.get("RunningFor", ""),
-                                  r.get("ID", "")])
-            it.setData(0, ID_ROLE, r.get("ID"))
+            project = parse_labels(r.get("Labels", "")).get(COMPOSE_LABEL)
+            status = r.get("Status", "")
+            ports = published_host_ports(r.get("Ports", ""))
+            it = QTreeWidgetItem([r.get("Names", ""), r.get("Image", ""),
+                                  state_text(state, exit_code_from_status(status)),
+                                  ", ".join(ports) if ports else compact_ports(r.get("Ports", "")),
+                                  r.get("RunningFor", ""), ""])
+            it.setData(0, ID_ROLE, cid)
             it.setData(0, STATE_ROLE, state)
-            it.setData(0, PORTS_ROLE, published_host_ports(r.get("Ports", "")))
-            it.setIcon(0, self._state_icon(state))
-            it.setToolTip(1, f"Durum: {state}")
+            it.setData(0, PORTS_ROLE, ports)
+            it.setIcon(0, state_dot(state))
+            it.setToolTip(2, status)
+            it.setToolTip(3, r.get("Ports", ""))
+            t.prepare(it)
             if state != "running":
                 for c in range(it.columnCount()):
-                    it.setForeground(c, self.palette().placeholderText())
+                    it.setForeground(c, dim)
+            elif ports:  # Docker Desktop gibi: port tıklanınca tarayıcıda açılır
+                it.setForeground(3, link)
+                f = it.font(3)
+                f.setUnderline(True)
+                it.setFont(3, f)
+                it.setToolTip(3, "Tarayıcıda aç: " + ", ".join(f"localhost:{p}" for p in ports))
             if project:
                 g = groups.get(project)
                 if g is None:
-                    g = QTreeWidgetItem([project])
+                    g = QTreeWidgetItem([project, "compose"])
+                    g.setData(0, GROUP_ROLE, project)
                     g.setIcon(0, icon("folder-docker", "folder-cloud", "folder"))
-                    self.ctree.addTopLevelItem(g)
+                    t.prepare(g, group=True)
+                    t.addTopLevelItem(g)
                     groups[project] = g
                 g.addChild(it)
             else:
-                self.ctree.addTopLevelItem(it)
-            if r.get("ID") in selected:
-                it.setSelected(True)
+                t.addTopLevelItem(it)
+            t.setItemWidget(it, 5, self._row_buttons(lambda it=it: [it], state in ACTIVE_STATES))
+            if cid == cur_key:
+                new_current = it
         for name, g in groups.items():
-            n = g.childCount()
-            up = sum(g.child(i).data(0, STATE_ROLE) == "running" for i in range(n))
-            g.setText(1, f"compose · {up}/{n} çalışıyor")
+            children = [g.child(i) for i in range(g.childCount())]
+            up = sum(c.data(0, STATE_ROLE) == "running" for c in children)
+            g.setText(2, f"{up}/{len(children)} çalışıyor")
             g.setExpanded(first_fill or name in expanded)
-        self.ctree.setSortingEnabled(True)
-        self.ctree.verticalScrollBar().setValue(scroll)
+            active = any(c.data(0, STATE_ROLE) in ACTIVE_STATES for c in children)
+            t.setItemWidget(g, 5, self._row_buttons(
+                lambda g=g: [g.child(i) for i in range(g.childCount())], active))
+            if name == cur_key:
+                new_current = g
+        t.end_fill()
+        if new_current is not None:
+            t.blockSignals(True)
+            t.setCurrentItem(new_current)
+            t.blockSignals(False)
+        t.verticalScrollBar().setValue(scroll)
         self._apply_filter(self.filter.text())
-        self._update_actions()
+        self._on_current_container()
         self.tabs.setTabText(0, f"Konteynerler ({running_count}/{len(rows)})")
         self.statusBar().showMessage(f"{running_count} çalışan, toplam {len(rows)} konteyner", 4000)
 
-    def _state_icon(self, state: str) -> QIcon:
-        return {
-            "running": icon("media-playback-start", "emblem-success"),
-            "paused": icon("media-playback-pause"),
-            "restarting": icon("view-refresh"),
-            "created": icon("document-new"),
-            "dead": icon("dialog-error"),
-        }.get(state, icon("media-playback-stopped", "media-playback-stop"))
+    def _on_current_container(self, *_):
+        if self.ctree.filling:
+            return
+        it = self.ctree.currentItem()
+        if it is None:
+            self.details.clear()
+        elif it.data(0, ID_ROLE):
+            self.details.show_container(it.data(0, ID_ROLE), it.text(0))
+        else:
+            self.details.show_group(it.text(0), [
+                (c.text(0), c.data(0, STATE_ROLE), c.text(1))
+                for c in (it.child(i) for i in range(it.childCount()))])
+        self._update_actions()
+
+    def _container_clicked(self, it: QTreeWidgetItem, col: int):
+        ports = it.data(0, PORTS_ROLE)
+        if col == 3 and ports and it.data(0, STATE_ROLE) == "running":
+            self.open_browser()
+
+    def _container_double_clicked(self, it: QTreeWidgetItem, col: int):
+        if it.data(0, ID_ROLE) and col != 3:
+            self.details.show_logs()
+
+    def _details_action(self, verb: str):
+        it = self.ctree.currentItem()
+        if it is None:
+            return
+        items = [it] if it.data(0, ID_ROLE) else [it.child(i) for i in range(it.childCount())]
+        if verb in ("start", "stop", "restart"):
+            self.cmd_selected(verb, items)
+        elif verb == "remove":
+            self.remove_containers(items)
+        elif verb == "shell":
+            self.shell()
+        elif verb == "browser":
+            self.open_browser()
+        elif verb == "logs_window":
+            self.logs()
 
     def _apply_filter(self, text: str):
         text = text.lower().strip()
 
         def match(it):
-            return not text or text in it.text(0).lower() or text in it.text(2).lower()
+            return not text or text in it.text(0).lower() or text in it.text(1).lower()
 
         for i in range(self.ctree.topLevelItemCount()):
             top = self.ctree.topLevelItem(i)
@@ -878,13 +1569,21 @@ class MainWindow(QMainWindow):
                     ch.setHidden(not show)
                     visible += show
                 top.setHidden(visible == 0)
+        self.c_selall.sync()
+
+    def _apply_image_filter(self, text: str):
+        text = text.lower().strip()
+        for it in self.itree.leaves():
+            it.setHidden(bool(text) and text not in f"{it.text(0)}:{it.text(1)}".lower())
+        self.i_selall.sync()
 
     def _fill_images(self, ok, rows, _err):
         if not ok:
             return
-        selected = {it.data(0, ID_ROLE) for it in self.itree.selectedItems()}
-        self.itree.setSortingEnabled(False)
-        self.itree.clear()
+        cur = self.itree.currentItem()
+        cur_ref = cur.data(0, ID_ROLE) if cur else None
+        self.itree.begin_fill()
+        new_current = None
         names = []
         for r in rows:
             repo, tag = r.get("Repository", ""), r.get("Tag", "")
@@ -896,10 +1595,14 @@ class MainWindow(QMainWindow):
                                   "" if used in ("N/A", "0") else used, r.get("ID", "")])
             it.setData(0, ID_ROLE, ref)
             it.setIcon(0, icon("package-x-generic", "application-x-archive"))
+            self.itree.prepare(it)
             self.itree.addTopLevelItem(it)
-            if ref in selected:
-                it.setSelected(True)
-        self.itree.setSortingEnabled(True)
+            if ref == cur_ref:
+                new_current = it
+        self.itree.end_fill()
+        if new_current is not None:
+            self.itree.setCurrentItem(new_current)
+        self._apply_image_filter(self.ifilter.text())
         self.image_names = sorted(set(names))
         self.tabs.setTabText(1, f"İmajlar ({len(rows)})")
         self._update_actions()
@@ -919,8 +1622,8 @@ class MainWindow(QMainWindow):
             self.refresh()
         self.docker.run(args, done)
 
-    def cmd_selected(self, verb: str):
-        sel = self._selected_containers()
+    def cmd_selected(self, verb: str, items=None):
+        sel = items or self._target_containers()
         if not sel:
             return
         names = ", ".join(it.text(0) for it in sel)
@@ -938,18 +1641,20 @@ class MainWindow(QMainWindow):
         self._docker_action([verb, it.data(0, ID_ROLE)], f"{it.text(0)}…",
                             f"{it.text(0)} {'sürdürüldü' if verb == 'unpause' else 'duraklatıldı'}")
 
-    def remove_containers(self):
-        sel = self._selected_containers()
+    def remove_containers(self, items=None):
+        sel = items or self._target_containers()
         if not sel:
             return
+        # Soru açıkken liste yenilenebilir; öğelerin bilgisini önceden al
+        ids = [it.data(0, ID_ROLE) for it in sel]
+        names = [it.text(0) for it in sel]
         running = [it.text(0) for it in sel if it.data(0, STATE_ROLE) == "running"]
-        text = "Şu konteynerler kaldırılsın mı?\n\n" + "\n".join(f"• {it.text(0)}" for it in sel)
+        text = "Şu konteynerler kaldırılsın mı?\n\n" + "\n".join(f"• {n}" for n in names)
         if running:
             text += "\n\nÇalışan konteynerler önce zorla durdurulacak."
         if not ask(self, "Konteynerleri kaldır", text):
             return
-        self._docker_action(["rm", "-f", *[it.data(0, ID_ROLE) for it in sel]],
-                            "Kaldırılıyor…", f"{len(sel)} konteyner kaldırıldı")
+        self._docker_action(["rm", "-f", *ids], "Kaldırılıyor…", f"{len(ids)} konteyner kaldırıldı")
 
     def prune_containers(self):
         if ask(self, "Temizle",
@@ -1011,11 +1716,13 @@ class MainWindow(QMainWindow):
             m.addSeparator() if a is None else m.addAction(a)
         it = self._current_container()
         if it:
+            # Menü açıkken liste yenilenebilir; değerleri şimdiden al
+            name, cid = it.text(0), it.data(0, ID_ROLE)
             m.addSeparator()
             m.addAction(icon("edit-copy"), "Adı kopyala",
-                        lambda: QApplication.clipboard().setText(it.text(0)))
+                        lambda: QApplication.clipboard().setText(name))
             m.addAction(icon("edit-copy"), "ID kopyala",
-                        lambda: QApplication.clipboard().setText(it.data(0, ID_ROLE)))
+                        lambda: QApplication.clipboard().setText(cid))
         m.exec(self.ctree.viewport().mapToGlobal(pos))
 
     # -- run -------------------------------------------------------------- #
@@ -1067,13 +1774,12 @@ class MainWindow(QMainWindow):
             self._open_output(f"Çekiliyor: {name}", ["pull", name], lambda _c: self.refresh())
 
     def run_from_image(self):
-        sel = self.itree.selectedItems()
-        if sel:
-            ref = sel[0].data(0, ID_ROLE)
-            self.new_run({"image": ref})
+        it = self.itree.currentItem()
+        if it is not None:
+            self.new_run({"image": it.data(0, ID_ROLE)})
 
-    def remove_images(self):
-        sel = self.itree.selectedItems()
+    def remove_images(self, items=None):
+        sel = items or self._target_images()
         if not sel:
             return
         refs = [it.data(0, ID_ROLE) for it in sel]
@@ -1182,6 +1888,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, ev):
         if not getattr(self, "self_test", False):
             self.settings.setValue("geometry", self.saveGeometry())
+            self.settings.setValue("splitter", self.splitter.saveState())
+        self.details.clear()
         self.docker.shutdown()
         self.events.blockSignals(True)
         self.events.kill()

@@ -8,7 +8,7 @@ Linux (KDE Plasma), macOS ve Windows için hafif, yerel görünümlü bir Docker
 | Windows 10/11 | Qt'nin `windows11` / `windowsvista` stili, koyu mod | Uygulamayla gelen tek renkli SVG set |
 | macOS | Aqua (`macos` stili), birleşik başlık ve araç çubuğu, global menü çubuğu, koyu mod | Uygulamayla gelen tek renkli SVG set |
 
-Arka planda yalnızca `docker` CLI'ı çağırır. Docker Desktop, OrbStack, Rancher Desktop ya da Docker Engine ile çalışır.
+Arka planda yalnızca `docker` CLI'ı çağırır. Docker Desktop, OrbStack, Rancher Desktop ya da Docker Engine ile çalışır; `docker` bulunamazsa `podman` kullanılır (ya da `docker` bir podman sembolik bağıysa). Podman'ın farklı JSON çıktısı uygulama içinde Docker biçimine çevrilir.
 
 ## Özellikler
 

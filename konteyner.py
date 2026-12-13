@@ -40,15 +40,16 @@ IS_LINUX = not (IS_MAC or IS_WIN)
 # PyInstaller paketinde veriler _MEIPASS altında; kaynaktan çalışırken betiğin yanında
 RES_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 ICON_DIR = RES_DIR / "icons"
-DOCKER = "docker"  # main() içinde tam yola çözülür
-COMPOSE_LABEL = "com.docker.compose.project"
+DOCKER = "docker"  # main() içinde tam yola çözülür ("docker" yoksa podman'a düşer)
+IS_PODMAN = False  # main() içinde, bulunan CLI podman ise True olur
+COMPOSE_LABELS = ("com.docker.compose.project", "io.podman.compose.project")
 ID_ROLE = Qt.UserRole
 STATE_ROLE = Qt.UserRole + 1
 PORTS_ROLE = Qt.UserRole + 2
 GROUP_ROLE = Qt.UserRole + 3
 STATE_TEXT = {"running": "Çalışıyor", "exited": "Durdu", "paused": "Duraklatıldı",
               "created": "Oluşturuldu", "restarting": "Yeniden başlıyor",
-              "removing": "Kaldırılıyor", "dead": "Ölü"}
+              "removing": "Kaldırılıyor", "dead": "Ölü", "stopped": "Durdu"}
 ACTIVE_STATES = ("running", "paused", "restarting")
 
 
@@ -185,12 +186,23 @@ def presets_file() -> Path:
 
 
 def find_docker() -> str | None:
-    """docker CLI'yı bulur. macOS'ta Finder'dan açılan uygulamalar kabuğun PATH'ini
-    görmediği için bilinen kurulum yerlerine de bakılır."""
-    found = shutil.which("docker")
+    """docker CLI'yı, yoksa podman'ı bulur. macOS'ta Finder'dan açılan uygulamalar
+    kabuğun PATH'ini görmediği için bilinen kurulum yerlerine de bakılır."""
+    return _find_cli("docker") or _find_cli("podman")
+
+
+def _find_cli(name: str) -> str | None:
+    found = shutil.which(name)
     if found:
         return found
     home = Path.home()
+    if name == "podman":
+        exe = ".exe" if IS_WIN else ""
+        cands = ["/usr/bin/podman", "/usr/local/bin/podman", "/opt/homebrew/bin/podman",
+                 "/home/linuxbrew/.linuxbrew/bin/podman", home / ".linuxbrew/bin/podman",
+                 "/opt/podman/bin/podman",
+                 Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / f"RedHat/Podman/podman{exe}"]
+        return next((str(c) for c in cands if Path(c).is_file() and os.access(c, os.X_OK)), None)
     if IS_MAC:
         cands = ["/usr/local/bin/docker", "/opt/homebrew/bin/docker",
                  home / ".docker/bin/docker", home / ".orbstack/bin/docker",
@@ -206,6 +218,14 @@ def find_docker() -> str | None:
         if Path(c).is_file() and os.access(c, os.X_OK):
             return str(c)
     return None
+
+
+def _is_podman(exe: str) -> bool:
+    try:
+        out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "podman" in out.lower()
 
 
 def open_in_terminal(args: list[str]) -> str | None:
@@ -251,6 +271,100 @@ def compact_ports(ports: str) -> str:
     return ", ".join(p.removeprefix("0.0.0.0:") for p in keep)
 
 
+# --------------------------------------------------------------------------- #
+# Docker / Podman çıktı farklarını gideren normalleştirme
+# --------------------------------------------------------------------------- #
+def _ago(ts) -> str:
+    """Epoch saniyesi ya da ISO metninden 'N minutes ago' (docker'ın biçimi)."""
+    try:
+        if isinstance(ts, (int, float)):
+            dt = datetime.fromtimestamp(ts, timezone.utc)
+        else:
+            dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return ""
+    secs = int((datetime.now(timezone.utc) - dt).total_seconds())
+    if secs < 0 or dt.year < 1971:
+        return ""
+    for unit, n in (("year", 31536000), ("month", 2592000), ("day", 86400),
+                    ("hour", 3600), ("minute", 60)):
+        if secs >= n:
+            v = secs // n
+            return f"{v} {unit}{'s' if v != 1 else ''} ago"
+    return "Less than a minute ago" if secs < 60 else ""
+
+
+def _human_size(n) -> str:
+    if not isinstance(n, (int, float)):
+        return str(n or "")
+    n = float(n)
+    for unit in ("B", "kB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.3g}{unit}"
+        n /= 1000
+    return ""
+
+
+def _podman_ports(ports) -> str:
+    out = []
+    for p in ports or []:
+        cp, hp = p.get("container_port"), p.get("host_port")
+        n, proto = p.get("range") or 1, p.get("protocol", "tcp")
+        c = f"{cp}-{cp + n - 1}" if n > 1 else f"{cp}"
+        if hp:
+            h = f"{hp}-{hp + n - 1}" if n > 1 else f"{hp}"
+            out.append(f"{p.get('host_ip') or '0.0.0.0'}:{h}->{c}/{proto}")
+        else:
+            out.append(f"{c}/{proto}")
+    return ", ".join(out)
+
+
+def norm_container(r: dict) -> dict:
+    """`ps --format {{json .}}` satırını docker'ın alan adlarına çevirir (podman dahil)."""
+    if isinstance(r.get("Names"), str) and isinstance(r.get("Ports", ""), str):
+        return r  # docker
+    names = r.get("Names")
+    state = r.get("State", "")
+    status = r.get("Status") or ""
+    if not status:
+        status = f"Exited ({r.get('ExitCode', 0)})" if state in ("exited", "stopped") \
+            else state.capitalize()
+    return {
+        "ID": (r.get("ID") or r.get("Id") or "")[:12],
+        "Names": ", ".join(names) if isinstance(names, list) else (names or ""),
+        "Image": r.get("Image", ""),
+        "State": state,
+        "Status": status,
+        "Labels": r.get("Labels") or {},
+        "Ports": r["Ports"] if isinstance(r.get("Ports"), str) else _podman_ports(r.get("Ports")),
+        "RunningFor": r.get("RunningFor") or _ago(r.get("Created", "")),
+    }
+
+
+def norm_image(r: dict) -> dict:
+    """`images --format {{json .}}` satırını docker'ın alan adlarına çevirir (podman dahil)."""
+    if "Repository" in r:
+        return r  # docker
+    cid = r.get("ID") or r.get("Id") or ""
+    used = r.get("Containers")
+    return {
+        "Repository": r.get("repository") or "<none>",
+        "Tag": r.get("tag") or "<none>",
+        "ID": cid.removeprefix("sha256:")[:12],
+        "Size": _human_size(r.get("Size")),
+        "CreatedSince": _ago(r.get("Created", "")),
+        "Containers": "" if used is None else str(used),
+    }
+
+
+
+def EVENTS_ARGS() -> list[str]:
+    # podman'ın olay nesnesinde .Action yok, aynı bilgi .Status alanında
+    return ["events", "--format", "{{.Type}} {{.%s}}" % ("Status" if IS_PODMAN else "Action")]
+
+
 def tool_button(action: QAction, text=True) -> QToolButton:
     """Eyleme bağlı, kenarlıksız düğme."""
     b = QToolButton(autoRaise=True)
@@ -271,7 +385,9 @@ def ask(parent, title: str, text: str) -> bool:
     return box.clickedButton() is yes
 
 
-def parse_labels(labels: str) -> dict[str, str]:
+def parse_labels(labels) -> dict[str, str]:
+    if isinstance(labels, dict):  # podman: etiketler nesne olarak gelir
+        return labels
     out = {}
     for part in labels.split(","):
         k, sep, v = part.partition("=")
@@ -812,9 +928,10 @@ class ContainerDetails(QWidget):
         policy = (hc.get("RestartPolicy") or {}).get("Name") or "no"
         row("Yeniden başlatma", e(policy))
         labels = cfg.get("Labels") or {}
-        if labels.get(COMPOSE_LABEL):
-            svc = labels.get("com.docker.compose.service", "")
-            row("Compose", e(labels[COMPOSE_LABEL]) + (f" / {e(svc)}" if svc else ""))
+        proj_key = next((k for k in COMPOSE_LABELS if labels.get(k)), None)
+        if proj_key:
+            svc = labels.get("com.docker.compose.service") or labels.get("io.podman.compose.service", "")
+            row("Compose", e(labels[proj_key]) + (f" / {e(svc)}" if svc else ""))
         nets = []
         for name, n in (ns.get("Networks") or {}).items():
             ip = (n or {}).get("IPAddress")
@@ -1384,11 +1501,11 @@ class MainWindow(QMainWindow):
         self.events.finished.connect(lambda *_: QTimer.singleShot(5000, self._restart_events))
         self.events.errorOccurred.connect(
             lambda e: e == QProcess.FailedToStart and QTimer.singleShot(5000, self._restart_events))
-        self.events.start(DOCKER, ["events", "--format", "{{.Type}} {{.Action}}"])
+        self.events.start(DOCKER, EVENTS_ARGS())
 
     def _restart_events(self):
         if self.events.state() == QProcess.NotRunning:
-            self.events.start(DOCKER, ["events", "--format", "{{.Type}} {{.Action}}"])
+            self.events.start(DOCKER, EVENTS_ARGS())
             self.refresh()
 
     def _on_event(self):
@@ -1402,8 +1519,10 @@ class MainWindow(QMainWindow):
         args = ["ps", "--format", "{{json .}}"]
         if not self.only_running.isChecked():
             args.insert(1, "-a")
-        self.docker.json_lines(args, self._fill_containers)
-        self.docker.json_lines(["images", "--format", "{{json .}}"], self._fill_images)
+        self.docker.json_lines(args, lambda ok, rows, err:
+                               self._fill_containers(ok, [norm_container(r) for r in rows], err))
+        self.docker.json_lines(["images", "--format", "{{json .}}"], lambda ok, rows, err:
+                               self._fill_images(ok, [norm_image(r) for r in rows], err))
 
     def _on_only_running(self, on):
         self.settings.setValue("showAll", not on)
@@ -1452,7 +1571,8 @@ class MainWindow(QMainWindow):
             state = r.get("State", "")
             cid = r.get("ID")
             running_count += state == "running"
-            project = parse_labels(r.get("Labels", "")).get(COMPOSE_LABEL)
+            labels = parse_labels(r.get("Labels", ""))
+            project = next((labels[k] for k in COMPOSE_LABELS if labels.get(k)), None)
             status = r.get("Status", "")
             ports = published_host_ports(r.get("Ports", ""))
             it = QTreeWidgetItem([r.get("Names", ""), r.get("Image", ""),
@@ -1945,7 +2065,7 @@ def self_test(app: QApplication) -> int:
 
 
 def main():
-    global DOCKER
+    global DOCKER, IS_PODMAN
     app = QApplication(sys.argv)
     app.setApplicationName(APP_ID)
     app.setApplicationDisplayName(APP_NAME)
@@ -1965,14 +2085,16 @@ def main():
     found = find_docker()
     if found:
         DOCKER = found
+        # `docker` podman'a bağlı bir kısayol/sembolik bağ da olabilir
+        IS_PODMAN = "podman" in Path(os.path.realpath(found)).name.lower() or _is_podman(found)
         # docker'ın yanındaki yardımcılar (credential helper vb.) da bulunabilsin
         os.environ["PATH"] = os.pathsep.join([str(Path(found).parent),
                                               os.environ.get("PATH", "")])
     if "--self-test" in sys.argv[1:]:
         return self_test(app)
     if not found:
-        QMessageBox.critical(None, APP_NAME, "docker komutu bulunamadı.\n\n"
-                             "Docker Desktop, OrbStack ya da Docker Engine kurulu olmalı.")
+        QMessageBox.critical(None, APP_NAME, "docker ya da podman komutu bulunamadı.\n\n"
+                             "Docker Desktop, OrbStack, Docker Engine ya da Podman kurulu olmalı.")
         return 1
     win = MainWindow()
     win.show()

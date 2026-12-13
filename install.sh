@@ -15,6 +15,14 @@ ln -sf "$app/konteyner.py" "$bin/konteyner"
 
 sed "s|^Exec=konteyner|Exec=$bin/konteyner|" "$here/konteyner.desktop" > "$data/applications/konteyner.desktop"
 install -m 644 "$here/konteyner.svg" "$data/icons/hicolor/scalable/apps/konteyner.svg"
+# Kullanıcı hicolor dizininde index.theme olmadığından Plasma yalnızca SVG içeren
+# scalable klasörünü tanımayabilir; PNG boyutları da kurulur.
+for f in "$here"/icons-png/*.png; do
+  size="$(basename "$f" .png)"
+  mkdir -p "$data/icons/hicolor/${size}x${size}/apps"
+  install -m 644 "$f" "$data/icons/hicolor/${size}x${size}/apps/konteyner.png"
+done
+touch "$data/icons" "$data/icons/hicolor"
 command -v kbuildsycoca6 >/dev/null && kbuildsycoca6 >/dev/null 2>&1 || true
 echo "Kuruldu: $bin/konteyner -> $app/konteyner.py"
 echo "Uygulama başlatıcısında 'Konteyner' olarak görünecek."
